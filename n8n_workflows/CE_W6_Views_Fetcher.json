@@ -1,0 +1,60 @@
+{
+  "name": "CE W6 Views Fetcher",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Schedule Every 6 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        120,
+        220
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "call_engine",
+      "name": "Call Clipping Engine API (Gemini/Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        420,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/workflows/w6",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Every 6 Hours": {
+      "main": [
+        [
+          {
+            "node": "Call Clipping Engine API (Gemini/Groq)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "ai_providers": [
+      "gemini",
+      "groq"
+    ],
+    "bedrock_claude_removed": true
+  }
+}

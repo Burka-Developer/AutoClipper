@@ -1,0 +1,54 @@
+{
+  "name": "CE W1 Intake and Clip Finder",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        120,
+        220
+      ],
+      "parameters": {
+        "path": "webhook/ce-w1-intake",
+        "httpMethod": "POST"
+      }
+    },
+    {
+      "id": "call_engine",
+      "name": "Call Clipping Engine API (Gemini/Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        420,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8787/api/sources",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Call Clipping Engine API (Gemini/Groq)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "ai_providers": [
+      "gemini",
+      "groq"
+    ],
+    "bedrock_claude_removed": true
+  }
+}

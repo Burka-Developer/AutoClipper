@@ -1,0 +1,60 @@
+{
+  "name": "CE Engine Job",
+  "nodes": [
+    {
+      "id": "trigger",
+      "name": "Execute Workflow Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        120,
+        220
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "call_engine",
+      "name": "Call Clipping Engine API (Gemini/Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        420,
+        220
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://127.0.0.1:8787/api/jobs",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Execute Workflow Trigger": {
+      "main": [
+        [
+          {
+            "node": "Call Clipping Engine API (Gemini/Groq)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "ai_providers": [
+      "gemini",
+      "groq"
+    ],
+    "bedrock_claude_removed": true
+  }
+}

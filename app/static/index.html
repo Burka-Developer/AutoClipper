@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clipping Engine — Console</title>
+  <link rel="stylesheet" href="/styles.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">CE</div>
+        <div>
+          <h1>Clipping Engine</h1>
+          <p class="subtitle">Gemini &amp; Groq Automated Clipping</p>
+        </div>
+      </div>
+
+      <div class="status-pills" id="healthPills">
+        <span class="pill" id="pillFfmpeg">FFmpeg</span>
+        <span class="pill" id="pillGemini">Gemini</span>
+        <span class="pill" id="pillGroq">Groq</span>
+        <span class="pill" id="pillSched">Scheduler</span>
+      </div>
+
+      <div class="top-actions">
+        <a class="btn btn-secondary btn-sm" href="/api/workbook/download" target="_blank" rel="noopener">Export .xlsx</a>
+        <button class="btn btn-primary btn-sm" id="refreshBtn" onclick="refreshAll(true)">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs-bar" aria-label="Primary navigation">
+    <div class="tabs-inner" id="mainTabs">
+      <button class="tab active" data-tab="intake">Intake</button>
+      <button class="tab" data-tab="studio">Clips &amp; 9:16 Variants</button>
+      <button class="tab" data-tab="publish">Publish &amp; Winners</button>
+      <button class="tab" data-tab="control">Control Sheet &amp; Logs</button>
+      <button class="tab" data-tab="settings">Settings &amp; Keys</button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- KPI BAR -->
+    <div class="kpi-row" id="kpiRow"></div>
+
+    <!-- LIVE WORKFLOW PIPELINE TRACKER -->
+    <section class="card workflow-card" id="workflowTrackerCard">
+      <div class="card-head">
+        <div class="head-title-group">
+          <h2>Workflow Status</h2>
+          <span class="badge" id="wfOverallBadge">Idle</span>
+        </div>
+        <div class="btn-row-tight">
+          <select id="wfSourceSelect" class="select-compact" onchange="onWfSourceChange()"></select>
+          <button class="btn btn-secondary btn-sm" id="wfCancelBtn" onclick="cancelActiveSource()">Cancel</button>
+          <button class="btn btn-primary btn-sm" id="wfRerunBtn" onclick="rerunSelectedSource()">Run Pipeline</button>
+        </div>
+      </div>
+
+      <div class="stepper" id="wfStepper"></div>
+
+      <div id="wfErrorBox" class="diag-list hidden"></div>
+
+      <details class="wf-logs-details" id="wfLogsDetails">
+        <summary>Task Logs (<span id="wfLogsCount">0</span>)</summary>
+        <div id="wfLogsList" class="logs-box compact-logs"></div>
+      </details>
+    </section>
+
+    <!-- TAB 1: INTAKE -->
+    <section class="panel active" id="tab-intake">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Submit Source Video</h2>
+
+          <label for="intakeCampaign">Campaign</label>
+          <select id="intakeCampaign"></select>
+
+          <label for="intakeUrl">Video URL (YouTube, Twitch, Kick, Drive, MP4)</label>
+          <input type="url" id="intakeUrl" placeholder="https://www.youtube.com/watch?v=..." />
+
+          <div class="btn-row">
+            <button class="btn btn-secondary" id="probeBtn" onclick="probeSource()">Check Source</button>
+            <button class="btn btn-primary" id="submitUrlBtn" onclick="submitSourceUrl()">Start Auto-Clipping</button>
+          </div>
+
+          <div id="probeResult" class="probe-box hidden"></div>
+
+          <hr class="divider" />
+          <h3>Upload Local Video</h3>
+          <form id="uploadForm" onsubmit="uploadSourceFile(event)" class="upload-row">
+            <input type="file" id="uploadFileInput" accept="video/*" required />
+            <button class="btn btn-secondary" id="uploadBtn" type="submit">Upload &amp; Clip</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Campaigns</h2>
+            <button class="btn btn-sm btn-secondary" onclick="toggleNewCampaign()">+ New Campaign</button>
+          </div>
+          <div id="newCampaignForm" class="subform hidden">
+            <input type="text" id="campName" placeholder="Campaign Name" />
+            <input type="url" id="campUrl" placeholder="Campaign URL" />
+            <div class="grid-2-tight">
+              <input type="number" id="campMinViews" value="25000" min="0" placeholder="Min Views" />
+              <select id="campNiche">
+                <option value="gaming">Gaming</option>
+                <option value="podcast">Podcast</option>
+                <option value="tech">Tech</option>
+                <option value="general">General</option>
+              </select>
+            </div>
+            <textarea id="campRules" rows="2" placeholder="Campaign rules (handles, audio rules, hashtags)"></textarea>
+            <div class="btn-row-tight">
+              <button class="btn btn-primary btn-sm" onclick="createCampaign()">Save Campaign</button>
+              <button class="btn btn-secondary btn-sm" onclick="toggleNewCampaign()">Cancel</button>
+            </div>
+          </div>
+          <div id="campaignsList" class="stack-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Sources Queue</h2>
+          <div class="btn-row-tight">
+            <button class="btn btn-sm btn-secondary" onclick="triggerWorkflow('/api/workflows/w2', 'W2 Cutter')">Run W2 Cut</button>
+            <button class="btn btn-sm btn-secondary" onclick="triggerWorkflow('/api/workflows/w3', 'W3 Planner')">Run W3 Plan</button>
+            <button class="btn btn-sm btn-secondary" onclick="triggerWorkflow('/api/workflows/w4', 'W4 Renderer')">Run W4 Render</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th><th>Campaign</th><th>Title</th><th>Quality</th><th>Score</th><th>Clips</th><th>Status</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="sourcesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CLIPS & 9:16 VARIANTS -->
+    <section class="panel" id="tab-studio">
+      <div class="card">
+        <div class="card-head">
+          <h2>Source Inspector</h2>
+          <div class="btn-row-tight">
+            <select id="studioSourceSelect" onchange="loadSourceDetail(true)"></select>
+            <a id="bundleDownloadBtn" class="btn btn-primary btn-sm disabled" href="#" aria-disabled="true">Download ZIP Bundle</a>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <h3>Audio Energy Spikes</h3>
+            <div id="spikesList" class="chip-list"></div>
+          </div>
+          <div>
+            <h3>Transcript</h3>
+            <div id="transcriptPreview" class="transcript-box">Select a source to view transcript.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Cut Clips (W2)</h2>
+        <div id="clipsGrid" class="cards-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2>9:16 Rendered Variants (W3 &amp; W4)</h2>
+        <div id="variantsGrid" class="cards-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PUBLISH & WINNERS -->
+    <section class="panel" id="tab-publish">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Schedule Post (W5)</h2>
+          <label for="pubVariant">Rendered Variant</label>
+          <select id="pubVariant"></select>
+          <label for="pubAccount">Connected Account</label>
+          <select id="pubAccount"></select>
+          <label for="pubScheduledAt">Schedule Time (UTC ISO, blank = now)</label>
+          <input type="text" id="pubScheduledAt" placeholder="2026-11-29T12:00:00Z" />
+          <div class="btn-row">
+            <button class="btn btn-primary" onclick="schedulePostUI()">Queue Post</button>
+            <button class="btn btn-secondary" onclick="triggerWorkflow('/api/workflows/w5', 'W5 Publisher')">Publish Due Now</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Connect Account</h2>
+          <div class="grid-2-tight">
+            <div>
+              <label for="accPlatform">Platform</label>
+              <select id="accPlatform">
+                <option value="youtube">YouTube</option>
+                <option value="instagram">Instagram</option>
+                <option value="tiktok">TikTok (Manual)</option>
+              </select>
+            </div>
+            <div>
+              <label for="accChannel">Channel Name</label>
+              <input type="text" id="accChannel" placeholder="Channel Name" />
+            </div>
+          </div>
+          <div class="grid-2-tight">
+            <div>
+              <label for="accHandle">Handle</label>
+              <input type="text" id="accHandle" placeholder="@handle" />
+            </div>
+            <div>
+              <label for="accExtId">Channel / IG User ID</label>
+              <input type="text" id="accExtId" placeholder="External ID" />
+            </div>
+          </div>
+          <label for="accTokenJson">Token JSON (saved in isolated vault)</label>
+          <textarea id="accTokenJson" rows="2" placeholder='{"access_token":"..."}'></textarea>
+          <div class="btn-row">
+            <button class="btn btn-secondary btn-sm" onclick="connectAccountUI()">Connect Account</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Winners &amp; Views (W6)</h2>
+          <button class="btn btn-primary btn-sm" onclick="triggerWorkflow('/api/workflows/w6', 'W6 Views Fetcher')">Refresh Views</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Post</th><th>Variant</th><th>Recipe</th><th>Campaign</th><th>Platform</th><th>Views</th><th>Target</th><th>Goal</th><th>Status</th><th>Link</th>
+              </tr>
+            </thead>
+            <tbody id="winnersTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Posts Queue</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Post</th><th>Variant</th><th>Account</th><th>Platform</th><th>Scheduled</th><th>Status</th><th>Views</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="postsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CONTROL SHEET & LOGS -->
+    <section class="panel" id="tab-control">
+      <div class="card" id="errorsDiagCard">
+        <div class="card-head">
+          <h2>Error Diagnostics &amp; Recovery</h2>
+          <span class="badge" id="errorCountBadge">0 errors</span>
+        </div>
+        <div id="globalDiagnosticsList" class="diag-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Clipping Control Sheet</h2>
+          <div class="btn-row-tight">
+            <a class="btn btn-sm btn-primary" href="/api/workbook/download" target="_blank" rel="noopener">Export .xlsx</a>
+            <button class="btn btn-sm btn-secondary" onclick="syncGoogleSheetsUI()">Sync Google Sheets</button>
+          </div>
+        </div>
+        <div class="subtabs" id="sheetTabs">
+          <button class="subtab active" onclick="showSheet('recipes', this)">Recipes</button>
+          <button class="subtab" onclick="showSheet('campaigns', this)">Campaigns</button>
+          <button class="subtab" onclick="showSheet('sources', this)">Sources</button>
+          <button class="subtab" onclick="showSheet('clips', this)">Clips</button>
+          <button class="subtab" onclick="showSheet('variants', this)">Variants</button>
+          <button class="subtab" onclick="showSheet('posts', this)">Posts</button>
+          <button class="subtab" onclick="showSheet('accounts', this)">Accounts</button>
+          <button class="subtab" onclick="showSheet('config', this)">Config</button>
+          <button class="subtab" onclick="showSheet('winners', this)">Winners</button>
+        </div>
+        <div id="sheetViewer" class="table-wrap"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Engine Jobs &amp; Watchdog</h2>
+          <div id="stuckAlertBox"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Job ID</th><th>Workflow</th><th>Status</th><th>Attempts</th><th>Updated</th><th>Error</th></tr>
+              </thead>
+              <tbody id="jobsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Audit Logs</h2>
+            <select id="logLevelFilter" class="select-compact" onchange="renderLogsOnly()">
+              <option value="ALL">All Levels</option>
+              <option value="ERROR">Errors Only</option>
+              <option value="WARN">Warnings &amp; Errors</option>
+            </select>
+          </div>
+          <div id="auditLogsBox" class="logs-box"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: SETTINGS & KEYS -->
+    <section class="panel" id="tab-settings">
+      <div class="grid-2">
+        <div class="card">
+          <h2>AI Provider Keys</h2>
+
+          <label for="keyGemini">Gemini API Key <span id="geminiStatusBadge" class="badge"></span></label>
+          <input type="password" id="keyGemini" placeholder="AIza... (blank keeps current)" />
+
+          <label for="keyGroq">Groq API Key <span id="groqStatusBadge" class="badge"></span></label>
+          <input type="password" id="keyGroq" placeholder="gsk_... (blank keeps current)" />
+
+          <div class="grid-2-tight">
+            <div>
+              <label for="cfgAiProvider">Primary Provider</label>
+              <select id="cfgAiProvider">
+                <option value="auto">Auto (Gemini -> Groq)</option>
+                <option value="gemini">Gemini</option>
+                <option value="groq">Groq</option>
+              </select>
+            </div>
+            <div>
+              <label for="cfgWhisperModel">Groq Whisper Model</label>
+              <input type="text" id="cfgWhisperModel" value="whisper-large-v3-turbo" />
+            </div>
+          </div>
+
+          <div class="grid-2-tight">
+            <div>
+              <label for="cfgGeminiModel">Gemini Model</label>
+              <input type="text" id="cfgGeminiModel" value="gemini-3.8-flash" />
+            </div>
+            <div>
+              <label for="cfgGroqModel">Groq LLM Model</label>
+              <input type="text" id="cfgGroqModel" value="openai/gpt-oss-120b" />
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn btn-primary" id="saveKeysBtn" onclick="saveSettingsUI()">Save Keys &amp; Models</button>
+            <button class="btn btn-secondary" id="testKeysBtn" onclick="testKeysUI()">Test Keys</button>
+          </div>
+          <div id="keyTestResult" class="probe-box hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>Cloud Sync (Optional)</h2>
+          <div class="grid-2-tight">
+            <div>
+              <label for="cfgS3Bucket">S3 Bucket</label>
+              <input type="text" id="cfgS3Bucket" placeholder="bucket-name" />
+            </div>
+            <div>
+              <label for="cfgS3Region">S3 Region</label>
+              <input type="text" id="cfgS3Region" placeholder="us-east-1" />
+            </div>
+          </div>
+          <label for="cfgSheetsId">Google Sheets ID</label>
+          <input type="text" id="cfgSheetsId" placeholder="Spreadsheet ID" />
+          <label for="cfgDriveFolder">Google Drive Folder ID</label>
+          <input type="text" id="cfgDriveFolder" placeholder="Drive Folder ID" />
+          <div class="btn-row">
+            <button class="btn btn-secondary" onclick="saveCloudUI()">Save Cloud Settings</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Pipeline Parameters</h2>
+          <button class="btn btn-primary btn-sm" onclick="savePipelineConfigUI()">Save Parameters</button>
+        </div>
+        <div class="grid-3">
+          <div>
+            <label for="pMinClip">Min Clip Length (sec)</label>
+            <input type="number" id="pMinClip" min="5" max="120" />
+          </div>
+          <div>
+            <label for="pMaxClip">Max Clip Length (sec)</label>
+            <input type="number" id="pMaxClip" min="15" max="180" />
+          </div>
+          <div>
+            <label for="pBatchCut">W2 Cut Batch Size</label>
+            <input type="number" id="pBatchCut" min="1" max="25" />
+          </div>
+          <div>
+            <label for="pViewsHours">W6 Views Poll (hours)</label>
+            <input type="number" id="pViewsHours" min="1" max="72" />
+          </div>
+          <div>
+            <label for="pTrackDays">W6 Track Window (days)</label>
+            <input type="number" id="pTrackDays" min="1" max="365" />
+          </div>
+          <div>
+            <label for="pPostSpacing">Post Spacing (min)</label>
+            <input type="number" id="pPostSpacing" min="5" max="1440" />
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/app.js?v=2"></script>
+</body>
+</html>
