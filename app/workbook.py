@@ -65,7 +65,7 @@ def _sync_workbook_locked(db_path: Path = DB_PATH, workbook_path: Path = WORKBOO
 
     with get_conn(db_path) as conn:
         campaigns = conn.execute(
-            "SELECT campaign_id, name, campaign_url, min_views, rules, niche, status, updated_at FROM campaigns ORDER BY campaign_id"
+            "SELECT campaign_id, name, campaign_url, min_views, rules, niche, accent_colour, logo_path, status, updated_at FROM campaigns ORDER BY campaign_id"
         ).fetchall()
         sources = conn.execute(
             "SELECT source_id, campaign_id, campaign_url, source_url, title, platform, duration_sec, resolution, fps, clippability_score, clips_found, drive_link, status, error_details, added_at FROM sources ORDER BY added_at DESC"
@@ -91,7 +91,7 @@ def _sync_workbook_locked(db_path: Path = DB_PATH, workbook_path: Path = WORKBOO
 
     _write_sheet(
         wb.create_sheet("Campaigns"),
-        ["campaign_id", "name", "campaign_url", "min_views", "rules", "niche", "status", "updated_at"],
+        ["campaign_id", "name", "campaign_url", "min_views", "rules", "niche", "accent_colour", "logo_path", "status", "updated_at"],
         [list(r) for r in campaigns],
     )
     _write_sheet(

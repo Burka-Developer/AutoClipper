@@ -111,7 +111,41 @@ def cut_output_path(source_id: str, clip_id: str) -> Path:
     return d / f"{clip_id}.mp4"
 
 
-def variant_output_path(source_id: str, clip_id: str, variant_id: str, recipe_id: str) -> Path:
-    d = VARIANTS_DIR / source_id / clip_id
+def slugify(text: str, max_len: int = 40) -> str:
+    """Lowercase ASCII slug safe for Windows/Linux filenames."""
+    import re
+
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    slug = slug[:max_len].rstrip("-")
+    return slug or "clip"
+
+
+def variant_filename(
+    source_id: str,
+    clip_order: int,
+    recipe_id: str,
+    framing: str = "",
+    hook: str = "",
+) -> str:
+    """Ordered, human-readable name, e.g. S0001_clip01_V6-stack_yeah-there-you-go-bro.mp4."""
+    style = f"{recipe_id}-{framing}" if framing else recipe_id
+    return f"{source_id}_clip{max(1, int(clip_order)):02d}_{style}_{slugify(hook)}.mp4"
+
+
+def variant_output_path(
+    source_id: str,
+    clip_id: str,
+    variant_id: str,
+    recipe_id: str,
+    clip_order: Optional[int] = None,
+    framing: str = "",
+    hook: str = "",
+) -> Path:
+    """One flat folder per source so rendered clips sort in playback order."""
+    if clip_order is None:
+        d = VARIANTS_DIR / source_id / clip_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{variant_id}_{recipe_id}.mp4"
+    d = VARIANTS_DIR / source_id
     d.mkdir(parents=True, exist_ok=True)
-    return d / f"{variant_id}_{recipe_id}.mp4"
+    return d / variant_filename(source_id, clip_order, recipe_id, framing, hook)

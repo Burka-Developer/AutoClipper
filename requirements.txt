@@ -6,6 +6,7 @@ python-multipart>=0.0.12
 pydantic>=2.9.0
 yt-dlp>=2025.1.1
 imageio-ffmpeg>=0.5.1
+opencv-python-headless>=4.10,<5  # 5.x dropped the bundled Haar face detector used for facecam detection
 openpyxl>=3.1.5
 google-genai>=1.0.0
 groq>=0.13.0

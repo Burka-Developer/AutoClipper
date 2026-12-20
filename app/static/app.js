@@ -63,6 +63,18 @@ function diagnoseError(rawMsg) {
       ],
     };
   }
+  if (low.includes('not a bot') || low.includes('cookies-from-browser')) {
+    return {
+      title: 'YouTube wants this computer to sign in (bot check)',
+      steps: [
+        'YouTube does this after many downloads from one IP. It is not a broken link.',
+        'Easiest: in Chrome install "Get cookies.txt LOCALLY", open youtube.com signed in, export cookies.txt, then in .env set YTDLP_COOKIES_FILE=C:\\path\\to\\cookies.txt and restart the app.',
+        'Or set YTDLP_COOKIES_FROM_BROWSER=edge (close Edge first). Chrome itself usually fails here: it encrypts its cookies.',
+        'Or download the MP4 yourself and use Upload Local Video.',
+        'Click Retry.',
+      ],
+    };
+  }
   if (low.includes('sign in') || low.includes('private') || low.includes('unavailable') || low.includes('yt-dlp') || low.includes('download')) {
     return {
       title: 'Source video could not be downloaded',
@@ -359,7 +371,11 @@ function renderCampaigns() {
       <div class="card-head" style="margin-bottom:6px;">
         <strong>${esc(c.name)}</strong>
         <div class="btn-row-tight">
-          <span class="badge">${esc(c.niche)} · min ${Number(c.min_views).toLocaleString()}</span>
+          <span class="badge" style="border-left:4px solid ${esc(c.accent_colour || '#00E5FF')}">${esc(c.niche)} · min ${Number(c.min_views).toLocaleString()}</span>
+          <label class="btn btn-sm btn-secondary" style="cursor:pointer;margin:0;" title="Upload PNG/JPG logo watermark">
+            ${c.logo_path ? 'Logo Set' : '+ Logo'}
+            <input type="file" accept=".png,.jpg,.jpeg,.webp" style="display:none;" onchange="uploadCampaignLogo('${esc(c.campaign_id)}', this)" />
+          </label>
           <button class="btn btn-sm btn-secondary" onclick="deleteCampaign('${esc(c.campaign_id)}')" title="Delete unused campaign">Delete</button>
         </div>
       </div>
@@ -540,10 +556,10 @@ function renderSheet() {
           <option value="no" ${r.active==='no'?'selected':''}>no</option>
         </select></td>
         <td><select onchange="updateRecipe('${r.recipe_id}', 'framing', this.value)">
-          ${['blur','black','white','crop'].map(o => `<option ${r.framing===o?'selected':''}>${o}</option>`).join('')}
+          ${['blur','black','white','crop','stack','auto'].map(o => `<option ${r.framing===o?'selected':''}>${o}</option>`).join('')}
         </select></td>
         <td><select onchange="updateRecipe('${r.recipe_id}', 'caption_style', this.value)">
-          ${['bold','oneword','kinetic','invert','headline'].map(o => `<option ${r.caption_style===o?'selected':''}>${o}</option>`).join('')}
+          ${['bold','oneword','kinetic','invert','headline','split'].map(o => `<option ${r.caption_style===o?'selected':''}>${o}</option>`).join('')}
         </select></td>
         <td><select onchange="updateRecipe('${r.recipe_id}', 'caption_position', this.value)">
           ${['top','middle','bottom'].map(o => `<option ${r.caption_position===o?'selected':''}>${o}</option>`).join('')}
@@ -642,6 +658,7 @@ async function createCampaign() {
         campaign_url,
         min_views: Number(document.getElementById('campMinViews').value || 10000),
         niche: document.getElementById('campNiche').value,
+        accent_colour: document.getElementById('campAccent') ? document.getElementById('campAccent').value : '#00E5FF',
         rules: document.getElementById('campRules').value,
       }),
     });
@@ -663,6 +680,22 @@ async function deleteCampaign(campaignId) {
     refreshAll();
   } catch (err) {
     toast(err.message);
+  }
+}
+
+async function uploadCampaignLogo(campaignId, inputEl) {
+  const file = inputEl.files && inputEl.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const res = await fetch(`/api/campaigns/${encodeURIComponent(campaignId)}/logo`, { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Upload failed');
+    toast(`Logo saved for ${campaignId}`);
+    refreshAll();
+  } catch (err) {
+    toast('Logo error: ' + err.message);
   }
 }
 

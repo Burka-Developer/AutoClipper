@@ -14,6 +14,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import DATA_DIR, SOURCES_DIR, load_env_dict
+from .vision_tracker import (
+    PANEL_ASPECT,
+    YUNET_MODEL,
+    _facecam_box,
+    _snap_to_overlay,
+    build_pan_crop_expr,
+    classify_clip_layout,
+    detect_facecam as _vt_detect_facecam,
+    track_subject_path,
+)
+
+detect_facecam = _vt_detect_facecam  # re-exported for callers/tests
+
+FONT_FILE = Path(__file__).resolve().parent / "assets" / "fonts" / "Montserrat-ExtraBold.ttf"
+PRO_FONT_NAME = "Montserrat ExtraBold"
 
 HOOK_TRIGGER_WORDS = (
     "secret",
@@ -65,6 +80,14 @@ def _ytdlp_base_opts() -> Dict[str, Any]:
     }
     if shutil.which("node"):
         opts["js_runtimes"] = {"node": {}}
+    # YouTube's "Sign in to confirm you're not a bot" wants a signed-in session: use the user's own cookies.
+    env = load_env_dict()
+    cookie_file = (env.get("YTDLP_COOKIES_FILE") or "").strip()
+    browser = (env.get("YTDLP_COOKIES_FROM_BROWSER") or "").strip().lower()
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+    elif browser:
+        opts["cookiesfrombrowser"] = (browser,)
     return opts
 
 
@@ -160,21 +183,7 @@ def probe_local_video(video_path: Path) -> Dict[str, Any]:
 def probe_source(source_url: str) -> Dict[str, Any]:
     """Pre-flight metadata & clippability probe (no video download)."""
     p = Path(source_url)
-    cached_mp4 = src_dir / "source.mp4"
-    if cached_mp4.exists() and cached_mp4.stat().st_size > 100_000:
-        video_path = cached_mp4
-        lv = probe_local_video(video_path)
-        meta = {
-            "title": "",
-            "platform": "youtube" if "youtu" in source_url.lower() else "web",
-            "duration_sec": float(lv["duration_sec"] or 0),
-            "width": int(lv["width"]),
-            "height": int(lv["height"]),
-            "fps": float(lv["fps"]),
-            "chapters": [],
-            "heatmap": [],
-        }
-    elif p.exists() and p.is_file():
+    if p.exists() and p.is_file():
         lv = probe_local_video(p)
         res = f"{lv['width']}x{lv['height']}"
         notes = []
@@ -603,12 +612,205 @@ def _color_pair(text_colour: str) -> Tuple[str, str]:
     return "&H00FFFFFF", "&H00000000"
 
 
+# Two-tone "streamer split" caption colours (ASS &HAABBGGRR): white lead words + accent punch words
+SPLIT_LEAD_COLOUR = "&H00FFFFFF"
+SPLIT_ACCENT_COLOUR = "&H00FFE500"  # RGB(0, 229, 255) cyan
+HIGHLIGHT_COLOUR = "&H0000E5FF"  # RGB(255, 229, 0) yellow: the word being spoken right now
+
+
+def _hex_to_ass(hex_color: str, fallback: str = SPLIT_ACCENT_COLOUR) -> str:
+    """Convert #RRGGBB to ASS &H00BBGGRR format."""
+    c = (hex_color or "").strip().lstrip("#")
+    if len(c) != 6:
+        return fallback
+    try:
+        r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    except ValueError:
+        return fallback
+    return f"&H00{b:02X}{g:02X}{r:02X}"
+
+
+def compute_speech_segments(
+    words: List[Dict[str, Any]],
+    clip_start: float,
+    clip_duration: float,
+    max_gap: float = 0.50,
+    pad: float = 0.12,
+) -> Tuple[List[Tuple[float, float]], List[Dict[str, Any]], float]:
+    """Identify spoken intervals to keep (dropping silences > max_gap) and remap word timestamps."""
+    rel: List[Dict[str, Any]] = []
+    for w in words:
+        ws = float(w.get("start", 0)) - clip_start
+        we = float(w.get("end", 0)) - clip_start
+        if we > 0 and ws < clip_duration:
+            rel.append({
+                "word": str(w.get("word", "")),
+                "start": max(0.0, ws),
+                "end": min(clip_duration, max(ws + 0.06, we)),
+            })
+    if not rel or clip_duration <= 1.0:
+        return [(0.0, clip_duration)], words, 0.0
+
+    intervals: List[List[float]] = []
+    for w in rel:
+        s = max(0.0, w["start"] - pad)
+        e = min(clip_duration, w["end"] + pad)
+        if intervals and (s - intervals[-1][1]) <= max_gap:
+            intervals[-1][1] = max(intervals[-1][1], e)
+        else:
+            intervals.append([s, e])
+
+    keep = [(round(s, 3), round(e, 3)) for s, e in intervals if e - s >= 0.15]
+    if not keep:
+        return [(0.0, clip_duration)], words, 0.0
+
+    kept_dur = sum(e - s for s, e in keep)
+    saved_sec = round(max(0.0, clip_duration - kept_dur), 3)
+
+    # Remap original absolute word timestamps onto tightened timeline (with clip_start=0)
+    remapped: List[Dict[str, Any]] = []
+    for w in rel:
+        new_s = remap_timestamp(w["start"], keep)
+        new_e = max(new_s + 0.06, remap_timestamp(w["end"], keep))
+        remapped.append({"word": w["word"], "start": round(new_s, 3), "end": round(new_e, 3)})
+    return keep, remapped, saved_sec
+
+
+def remap_timestamp(t: float, keep_segments: List[Tuple[float, float]]) -> float:
+    """Map a timestamp from original clip time to tightened timeline after dead-air cuts."""
+    acc = 0.0
+    for s, e in keep_segments:
+        if t < s:
+            return round(acc, 3)
+        if t <= e:
+            return round(acc + (t - s), 3)
+        acc += e - s
+    return round(acc, 3)
+
+
+def tighten_dead_air(cut_path: Path, keep_segments: List[Tuple[float, float]], out_path: Path) -> Path:
+    """Concatenate kept speech segments via FFmpeg trim/atrim to drop dead air."""
+    ffmpeg_bin = resolve_ffmpeg()
+    parts: List[str] = []
+    v_labels: List[str] = []
+    a_labels: List[str] = []
+    for idx, (s, e) in enumerate(keep_segments):
+        parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}];")
+        parts.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{idx}];")
+        v_labels.append(f"[v{idx}]")
+        a_labels.append(f"[a{idx}]")
+    n = len(keep_segments)
+    fc = "".join(parts) + "".join(f"{v_labels[i]}{a_labels[i]}" for i in range(n)) + f"concat=n={n}:v=1:a=1[outv][outa]"
+    cmd = [
+        ffmpeg_bin, "-y", "-i", str(cut_path),
+        "-filter_complex", fc,
+        "-map", "[outv]", "-map", "[outa]",
+        *_encoder_args(preset="veryfast", crf=19),
+        "-c:a", "aac", "-b:a", "128k",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        # Video-only fallback if source cut has no audio stream
+        v_only = "".join(
+            f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{i}];"
+            for i, (s, e) in enumerate(keep_segments)
+        ) + "".join(v_labels) + f"concat=n={n}:v=1:a=0[outv]"
+        cmd2 = [
+            ffmpeg_bin, "-y", "-i", str(cut_path),
+            "-filter_complex", v_only,
+            "-map", "[outv]",
+            *_encoder_args(preset="veryfast", crf=19), "-an",
+            str(out_path),
+        ]
+        proc2 = subprocess.run(cmd2, capture_output=True, text=True)
+        if proc2.returncode != 0:
+            raise RuntimeError(f"Dead-air jump-cut failed: {proc.stderr[-400:]}")
+    return out_path
+
+
+def build_spike_zoom_expr(spike_times: List[float], zoom_peak: float = 1.08, duration: float = 0.55) -> str:
+    """Build an FFmpeg zoom factor expression pulsing to zoom_peak on up to 4 audio spikes."""
+    picked: List[float] = []
+    for t in sorted(float(x) for x in spike_times):
+        if t < 0.2:
+            continue
+        if all(abs(t - p) >= 4.0 for p in picked):
+            picked.append(round(t, 2))
+        if len(picked) >= 4:
+            break
+    if not picked:
+        return "1"
+    half = duration / 2.0
+    delta = zoom_peak - 1.0
+    terms = [
+        f"if(between(t,{max(0.0, t - 0.1):.2f},{t + duration:.2f}),{delta:.3f}*(1-abs(t-{t + half:.2f})/{half:.2f}),0)"
+        for t in picked
+    ]
+    return f"max(1,1+{'+'.join(terms)})"
+
+
+def _split_caption_events(
+    rel_words: List[Dict[str, Any]],
+    pos: str,
+    accent_ass: str = SPLIT_ACCENT_COLOUR,
+) -> List[str]:
+    """One short line at a time (white first half, accent second half); spoken word pops in yellow."""
+    if pos == "middle":
+        placement = "\\an5\\pos(540,960)"
+    elif pos == "top":
+        placement = "\\an8\\pos(540,340)"
+    else:
+        placement = "\\an2\\pos(540,1500)"
+
+    groups: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    for w in rel_words:
+        line_len = sum(len(x["word"]) + 1 for x in cur) + len(w["word"])
+        if cur and (len(cur) >= 5 or line_len > 22 or (w["start"] - cur[-1]["end"]) >= 0.5):
+            groups.append(cur)
+            cur = []
+        cur.append(w)
+        if w["word"].endswith((".", "!", "?")) and len(cur) >= 2:
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+
+    events: List[str] = []
+    pop_word = "\\fscx118\\fscy118\\t(0,90,\\fscx100\\fscy100)"
+    for grp in groups:
+        items = [(_escape_ass(w["word"].upper().strip(".,!?")), w["start"], w["end"]) for w in grp]
+        items = [it for it in items if it[0]]
+        if not items:
+            continue
+        lead_n = max(1, len(items) // 2)
+        for j, (_, w_start, _) in enumerate(items):
+            w_end = items[j + 1][1] if j + 1 < len(items) else items[-1][2]
+            glow, crisp = [], []
+            for n, (tok, _, _) in enumerate(items):
+                if n == j:
+                    glow.append(f"{{\\3c{HIGHLIGHT_COLOUR}&{pop_word}}}{tok}{{\\fscx100\\fscy100}}")
+                    crisp.append(f"{{\\c{HIGHLIGHT_COLOUR}&{pop_word}}}{tok}{{\\fscx100\\fscy100}}")
+                else:
+                    lead = n < lead_n
+                    glow.append(f"{{\\3c{'&H000000' if lead else accent_ass}&}}{tok}")
+                    crisp.append(f"{{\\c{SPLIT_LEAD_COLOUR if lead else accent_ass}&}}{tok}")
+            line_pop = "\\fscx108\\fscy108\\t(0,100,\\fscx100\\fscy100)" if j == 0 else ""
+            start, end = _ass_time(w_start), _ass_time(w_end)
+            events.append(f"Dialogue: 0,{start},{end},Split,,0,0,0,,{{{placement}{line_pop}\\1a&HFF&\\bord14\\blur12\\shad0}}{' '.join(glow)}")
+            events.append(f"Dialogue: 1,{start},{end},Split,,0,0,0,,{{{placement}{line_pop}}}{' '.join(crisp)}")
+    return events
+
+
 def _build_ass_subtitles(
     words: List[Dict[str, Any]],
     clip_start: float,
     clip_duration: float,
     recipe: Dict[str, Any],
     top_text: str,
+    accent_colour: str = "#00E5FF",
+    font_name: Optional[str] = None,
 ) -> str:
     style_name = (recipe.get("caption_style") or "bold").lower().strip()
     pos = (recipe.get("caption_position") or "bottom").lower().strip()
@@ -616,13 +818,16 @@ def _build_ass_subtitles(
     top_enabled = (recipe.get("top_text") or "on").lower().strip() == "on"
 
     primary, outline = _color_pair(text_colour)
-    # Alignment: 2=bottom-center, 5=middle-center, 8=top-center
+    accent_ass = _hex_to_ass(accent_colour, SPLIT_ACCENT_COLOUR)
+    resolved_font = font_name or (PRO_FONT_NAME if FONT_FILE.exists() else "Arial")
+
+    # Respect Reels/Shorts/TikTok UI safe zones (bottom 22%, right 13%)
     if pos == "top":
-        align, margin_v = 8, 360
+        align, margin_v = 8, 340
     elif pos == "middle":
         align, margin_v = 5, 0
     else:
-        align, margin_v = 2, 260
+        align, margin_v = 2, 420
 
     border_style = 3 if style_name == "invert" else 1
     outline_sz = 12 if style_name == "invert" else 5
@@ -639,8 +844,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,Arial,{font_size},{primary},&H0000D7FF,{outline},{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_sz},{shadow_sz},{align},60,60,{margin_v},1
-Style: TopHook,Arial,58,{primary},&H0000D7FF,{outline},&HA0000000,-1,0,0,0,100,100,0,0,3,16,0,8,70,70,150,1
+Style: Cap,{resolved_font},{font_size},{primary},{accent_ass},{outline},{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_sz},{shadow_sz},{align},80,140,{margin_v},1
+Style: TopHook,{resolved_font},56,{primary},{accent_ass},{outline},&HA0000000,-1,0,0,0,100,100,0,0,3,16,0,8,80,140,190,1
+Style: Split,{resolved_font},82,&H00FFFFFF,{accent_ass},&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,4,3,5,70,70,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -651,7 +857,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         wrapped = "\\N".join(textwrap.wrap(top_text.strip(), width=26)[:2])
         events.append(f"Dialogue: 1,0:00:00.00,{_ass_time(clip_duration)},TopHook,,0,0,0,,{_escape_ass(wrapped)}")
 
-    # Filter words relative to clip
     rel_words = []
     for w in words:
         ws = float(w.get("start", 0)) - clip_start
@@ -668,26 +873,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if not rel_words:
         return header + "\n".join(events) + "\n"
 
-    if style_name == "oneword":
+    if style_name == "split":
+        events.extend(_split_caption_events(rel_words, pos, accent_ass=accent_ass))
+    elif style_name == "oneword":
         for w in rel_words:
             txt = _escape_ass(w["word"].upper())
             events.append(
                 f"Dialogue: 0,{_ass_time(w['start'])},{_ass_time(w['end'])},Cap,,0,0,0,,{{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}}{txt}"
             )
     elif style_name == "kinetic":
-        # Group into 3-word phrases with \k karaoke timing
         group_size = 3
         for i in range(0, len(rel_words), group_size):
             grp = rel_words[i : i + group_size]
             g_start = grp[0]["start"]
             g_end = grp[-1]["end"]
             parts = []
-            for idx, w in enumerate(grp):
+            for w in grp:
                 dur_cs = max(8, int(round((w["end"] - w["start"]) * 100)))
                 parts.append(f"{{\\k{dur_cs}}}{_escape_ass(w['word'].upper())}")
             events.append(f"Dialogue: 0,{_ass_time(g_start)},{_ass_time(g_end)},Cap,,0,0,0,,{' '.join(parts)}")
     else:
-        # bold (2-3 words), invert (3 words), headline (5 words)
         max_w = 5 if style_name == "headline" else 3
         groups: List[List[Dict[str, Any]]] = []
         cur: List[Dict[str, Any]] = []
@@ -712,6 +917,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return header + "\n".join(events) + "\n"
 
 
+def _resolve_layout_for_render(
+    video_path: Path,
+    framing: str,
+    use_gemini_vision: bool,
+) -> Dict[str, Any]:
+    """Use Vision classifier, honoring monkeypatched detect_facecam in tests."""
+    if framing not in ("stack", "auto"):
+        return {"layout_type": "fixed", "webcam_box": None, "exclude_zones": []}
+    if detect_facecam is not _vt_detect_facecam:
+        cam = detect_facecam(video_path)
+        return {
+            "layout_type": "streamer_gameplay" if cam else "gameplay_only",
+            "webcam_box": cam,
+            "exclude_zones": [],
+        }
+    return classify_clip_layout(video_path, use_gemini=use_gemini_vision)
+
+
 def render_variant(
     cut_path: Path,
     recipe: Dict[str, Any],
@@ -720,47 +943,138 @@ def render_variant(
     clip_duration: float,
     top_text: str,
     out_path: Path,
+    campaign: Optional[Dict[str, Any]] = None,
+    audio_spikes: Optional[List[float]] = None,
+    remove_dead_air: bool = False,
+    use_gemini_vision: bool = True,
 ) -> Path:
-    """Render 1080x1920 vertical MP4 applying framing, caption style, position, colour, and top_text."""
+    """Render 1080x1920 vertical MP4 with smart layout tracking, dead-air cuts, spike zooms, and branding."""
     ffmpeg_bin = resolve_ffmpeg()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     framing = (recipe.get("framing") or "blur").lower().strip()
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="ce_ass_"))
-    ass_file = tmp_dir / "captions.ass"
-    ass_content = _build_ass_subtitles(words, clip_start, clip_duration, recipe, top_text)
-    ass_file.write_text(ass_content, encoding="utf-8")
+    working_video = cut_path
+    eff_words = words
+    eff_start = clip_start
+    eff_dur = clip_duration
+    eff_spikes = [
+        float(x["sec"]) if isinstance(x, dict) else float(x)
+        for x in (audio_spikes or [])
+        if not isinstance(x, dict) or "sec" in x
+    ]
 
     try:
-        if framing == "crop":
+        # Milestone 2: Optional dead-air jump cuts (strip silences > 0.5s)
+        if remove_dead_air and words:
+            keep_segs, remapped_words, saved_sec = compute_speech_segments(words, clip_start, clip_duration)
+            if len(keep_segs) >= 2 and saved_sec >= 0.8:
+                tight_mp4 = tmp_dir / "tightened.mp4"
+                working_video = tighten_dead_air(cut_path, keep_segs, tight_mp4)
+                eff_words = remapped_words
+                eff_start = 0.0
+                eff_dur = sum(e - s for s, e in keep_segs)
+                eff_spikes = [remap_timestamp(t, keep_segs) for t in eff_spikes]
+
+        layout = _resolve_layout_for_render(working_video, framing, use_gemini_vision)
+        ltype = layout.get("layout_type", "fixed")
+        cam_box = layout.get("webcam_box")
+
+        # Adjust caption position automatically if a stack/auto clip routed to full-frame speaker mode
+        eff_recipe = dict(recipe)
+        if framing in ("stack", "auto") and ltype in ("podcast_two_shot", "talking_head", "irl"):
+            if (eff_recipe.get("caption_position") or "").lower() == "middle":
+                eff_recipe["caption_position"] = "bottom"
+
+        # Copy bundled display font into tmp_dir so libass finds it reliably with fontsdir=.
+        ass_filter = "ass=captions.ass"
+        if FONT_FILE.exists():
+            shutil.copy2(FONT_FILE, tmp_dir / FONT_FILE.name)
+            ass_filter = "ass=captions.ass:fontsdir=."
+
+        accent_colour = str((campaign or {}).get("accent_colour") or "#00E5FF")
+        ass_file = tmp_dir / "captions.ass"
+        ass_file.write_text(
+            _build_ass_subtitles(eff_words, eff_start, eff_dur, eff_recipe, top_text, accent_colour=accent_colour),
+            encoding="utf-8",
+        )
+
+        lv = probe_local_video(working_video)
+        src_w, src_h = max(2, int(lv["width"])), max(2, int(lv["height"]))
+        zoom_expr = build_spike_zoom_expr(eff_spikes)
+
+        if framing in ("stack", "auto") and ltype == "streamer_gameplay" and cam_box:
+            cx, cy, cw, ch = cam_box
+            # Bottom half: YOLO-tracked gameplay crop zoomed onto character/car
+            g_crop_h = max(2, int(round(src_h * 0.82)) & ~1)
+            g_crop_w = min(src_w, max(2, int(round(g_crop_h * PANEL_ASPECT)) & ~1))
+            g_y = max(0, min(src_h - g_crop_h, int(round((src_h - g_crop_h) * 0.72))))
+            keyframes = track_subject_path(working_video, layout)
+            x_min, x_max = 0, max(0, src_w - g_crop_w)
+            if cy + ch > g_y and cy < g_y + g_crop_h:
+                if cx + cw / 2 < src_w * 0.35 and (src_w - (cx + cw)) >= g_crop_w:
+                    x_min = min(x_max, cx + cw)
+                elif cx + cw / 2 > src_w * 0.65 and cx >= g_crop_w:
+                    x_max = max(x_min, cx - g_crop_w)
+            pan_expr = build_pan_crop_expr(keyframes, g_crop_w, src_w, min_x=x_min, max_x_override=x_max)
+
+            cam_chain = f"[0:v]crop={cw}:{ch}:{cx}:{cy},scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1"
+            if zoom_expr != "1":
+                cam_chain += f",scale=w='trunc(1080*({zoom_expr})/2)*2':h='trunc(960*({zoom_expr})/2)*2':eval=frame,crop=1080:960:(iw-1080)/2:(ih-960)/2"
+            cam_chain += "[cam];"
+
             filter_complex = (
-                "[0:v]crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=1080:1920,setsar=1,ass=captions.ass[v]"
+                f"[0:v]split=2[cam_src][game_src];"
+                f"{cam_chain.replace('[0:v]', '[cam_src]')}"
+                f"[game_src]crop=w={g_crop_w}:h={g_crop_h}:x='{pan_expr}':y={g_y},scale=1080:960,setsar=1[game];"
+                f"[cam][game]vstack=inputs=2,{ass_filter}[v_sub]"
             )
+        elif (framing in ("stack", "auto") and ltype in ("podcast_two_shot", "talking_head", "irl")) or framing == "crop":
+            # Full-frame 9:16 active-speaker / face-tracked pan
+            crop_h = src_h
+            crop_w = min(src_w, max(2, int(round(crop_h * 9 / 16)) & ~1))
+            track_layout = layout if ltype in ("podcast_two_shot", "talking_head", "irl") else {"layout_type": "irl"}
+            keyframes = track_subject_path(working_video, track_layout)
+            pan_expr = build_pan_crop_expr(keyframes, crop_w, src_w)
+            chain = f"[0:v]crop={crop_w}:{crop_h}:x='{pan_expr}':y=0,scale=1080:1920,setsar=1"
+            if zoom_expr != "1":
+                chain += f",scale=w='trunc(1080*({zoom_expr})/2)*2':h='trunc(1920*({zoom_expr})/2)*2':eval=frame,crop=1080:1920:(iw-1080)/2:(ih-1920)/2"
+            filter_complex = f"{chain},{ass_filter}[v_sub]"
         elif framing == "black":
             filter_complex = (
                 "color=c=black:s=1080x1920:r=30[bg];"
                 "[0:v]scale=1080:-2,setsar=1[fg];"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,ass=captions.ass[v]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,{ass_filter}[v_sub]"
             )
         elif framing == "white":
             filter_complex = (
                 "color=c=white:s=1080x1920:r=30[bg];"
                 "[0:v]scale=1080:-2,setsar=1[fg];"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,ass=captions.ass[v]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,{ass_filter}[v_sub]"
             )
         else:
-            # blur (default) — downscale before boxblur for ~5x faster CPU rendering
             filter_complex = (
                 "[0:v]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,scale=1080:1920[bg];"
                 "[0:v]scale=1080:-2,setsar=1[fg];"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2,ass=captions.ass[v]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{ass_filter}[v_sub]"
             )
+
+        logo_raw = str((campaign or {}).get("logo_path") or "").strip()
+        logo_file = Path(logo_raw) if logo_raw else None
+        has_logo = bool(logo_file and logo_file.is_file())
+        extra_inputs: List[str] = []
+        if has_logo and logo_file is not None:
+            extra_inputs = ["-i", str(logo_file.resolve())]
+            filter_complex += ";[1:v]scale=110:-1,format=rgba,colorchannelmixer=aa=0.85[logo];[v_sub][logo]overlay=48:120[v]"
+        else:
+            filter_complex = filter_complex.replace("[v_sub]", "[v]")
 
         cmd = [
             ffmpeg_bin,
             "-y",
             "-i",
-            str(cut_path.resolve()),
+            str(working_video.resolve()),
+            *extra_inputs,
             "-filter_complex",
             filter_complex,
             "-map",
@@ -781,12 +1095,8 @@ def render_variant(
         ]
         proc = subprocess.run(cmd, cwd=str(tmp_dir), capture_output=True, text=True)
         if proc.returncode != 0:
-            raise RuntimeError(f"FFmpeg variant render failed ({framing}): {proc.stderr[-600:]}")
+            raise RuntimeError(f"FFmpeg variant render failed ({framing}/{ltype}): {proc.stderr[-600:]}")
     finally:
-        try:
-            ass_file.unlink(missing_ok=True)
-            tmp_dir.rmdir()
-        except Exception:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return out_path

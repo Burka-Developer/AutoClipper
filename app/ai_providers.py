@@ -15,7 +15,7 @@ from typing import Any, Dict, List
 
 from .config import get_api_keys
 
-GEMINI_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite")
+GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite")
 GROQ_FALLBACK_MODELS = ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b")
 _MODEL_COOLDOWN: Dict[str, float] = {}
 
@@ -95,6 +95,49 @@ def _call_gemini_json(
                 continue
             raise
     raise last_exc or RuntimeError("Gemini call failed")
+
+
+def call_gemini_vision_json(
+    prompt: str,
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    model: str = "gemini-2.5-flash",
+    temperature: float = 0.1,
+) -> tuple[Any, str]:
+    """Single multimodal Gemini Vision call returning parsed JSON (used for 1-call layout analysis)."""
+    api_key = get_api_keys()["gemini_api_key"]
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY not configured")
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20000))
+    part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+    last_exc: Exception | None = None
+    for cand_model in _dedup_models(model, GEMINI_FALLBACK_MODELS):
+        if _is_cooling(cand_model):
+            continue
+        try:
+            resp = client.models.generate_content(
+                model=cand_model,
+                contents=[prompt, part],
+                config=types.GenerateContentConfig(
+                    temperature=temperature,
+                    response_mime_type="application/json",
+                ),
+            )
+            text = getattr(resp, "text", None) or ""
+            if not text and getattr(resp, "candidates", None):
+                text = "".join(getattr(p, "text", "") or "" for p in resp.candidates[0].content.parts)
+            return _extract_json_block(text), cand_model
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if any(tok in msg for tok in ("404", "NOT_FOUND", "no longer available", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "timed out", "Timeout")):
+                _cool_model(cand_model, 300.0)
+                continue
+            raise
+    raise last_exc or RuntimeError("Gemini Vision call failed")
 
 
 def _call_groq_json(

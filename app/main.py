@@ -77,9 +77,32 @@ def _watchdog_tick() -> None:
         log_event("Watchdog", f"{len(stuck)} rows stuck >60m in new/working: {[s['row_id'] for s in stuck]}", level="WARN")
 
 
+def _silence_windows_connection_reset() -> None:
+    """Ignore harmless WinError 10054 when the browser aborts a video range request mid-stream."""
+    import asyncio
+    import sys
+
+    if sys.platform != "win32":
+        return
+    loop = asyncio.get_running_loop()
+    default_handler = loop.get_exception_handler()
+
+    def _handler(lp: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+            return
+        if default_handler is not None:
+            default_handler(lp, context)
+        else:
+            lp.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _SCHEDULER
+    _silence_windows_connection_reset()
     init_db()
     sync_workbook()
     cfg = get_config_map()
@@ -114,6 +137,16 @@ class CampaignCreate(BaseModel):
     min_views: int = 10000
     rules: str = ""
     niche: str = "general"
+    accent_colour: str = "#00E5FF"
+    logo_path: str = ""
+
+
+class CampaignUpdate(BaseModel):
+    name: Optional[str] = None
+    rules: Optional[str] = None
+    accent_colour: Optional[str] = None
+    min_views: Optional[int] = None
+    niche: Optional[str] = None
 
 
 class ProbeRequest(BaseModel):
@@ -265,12 +298,61 @@ def api_create_campaign(body: CampaignCreate) -> Dict[str, Any]:
         cid = next_id(conn, "campaigns", "campaign_id", "CAMP")
         conn.execute(
             """
-            INSERT INTO campaigns (campaign_id, name, campaign_url, min_views, rules, niche, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            INSERT INTO campaigns (campaign_id, name, campaign_url, min_views, rules, niche, accent_colour, logo_path, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
             """,
-            (cid, body.name.strip(), body.campaign_url.strip(), body.min_views, body.rules.strip(), body.niche.strip(), now, now),
+            (
+                cid,
+                body.name.strip(),
+                body.campaign_url.strip(),
+                body.min_views,
+                body.rules.strip(),
+                body.niche.strip(),
+                (body.accent_colour or "#00E5FF").strip(),
+                body.logo_path.strip(),
+                now,
+                now,
+            ),
         )
         row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (cid,)).fetchone()
+    sync_workbook()
+    return dict(row)
+
+
+@app.put("/api/campaigns/{campaign_id}")
+def api_update_campaign(campaign_id: str, body: CampaignUpdate) -> Dict[str, Any]:
+    fields = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not fields:
+        raise HTTPException(400, "No fields to update")
+    fields["updated_at"] = utc_now()
+    with get_conn() as conn:
+        sets = ", ".join(f"{k}=?" for k in fields)
+        conn.execute(f"UPDATE campaigns SET {sets} WHERE campaign_id=?", (*fields.values(), campaign_id))
+        row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Campaign not found: {campaign_id}")
+    sync_workbook()
+    return dict(row)
+
+
+@app.post("/api/campaigns/{campaign_id}/logo")
+async def api_upload_campaign_logo(campaign_id: str, file: UploadFile = File(...)) -> Dict[str, Any]:
+    ext = Path(file.filename or "logo.png").suffix.lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(400, f"Unsupported logo extension: {ext}")
+    logo_dir = DATA_DIR / "logos"
+    logo_dir.mkdir(parents=True, exist_ok=True)
+    dest = logo_dir / f"{campaign_id}{ext}"
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE campaigns SET logo_path=?, updated_at=? WHERE campaign_id=?",
+            (str(dest), utc_now(), campaign_id),
+        )
+        row = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Campaign not found: {campaign_id}")
     sync_workbook()
     return dict(row)
 

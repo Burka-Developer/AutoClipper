@@ -42,7 +42,7 @@ Campaign rules, to be strictly followed when present:
 {{rules}}
 
 Return ONLY valid JSON: an array of objects with keys:
-"start_sec" (number), "end_sec" (number), "hook" (string, catchy <=100 chars), "reason" (string), "score" (integer 1-100), "category" ("emotional_spike"|"micro_story"|"hot_take"|"tutorial"|"gaming_clutch")."""
+"start_sec" (number), "end_sec" (number), "hook" (string, catchy <=100 chars), "reason" (string), "score" (integer 1-100), "hook_score" (integer 1-100), "retention_score" (integer 1-100), "payoff_score" (integer 1-100), "category" ("emotional_spike"|"micro_story"|"hot_take"|"tutorial"|"gaming_clutch")."""
 
 DEFAULT_CONFIG_ROWS = {
     "views_every_hours": ("6", "How often W6 Views Fetcher polls tracked posts (hours)"),
@@ -54,6 +54,8 @@ DEFAULT_CONFIG_ROWS = {
     "min_clip_sec": ("20", "Minimum candidate clip length in seconds"),
     "max_clip_sec": ("90", "Maximum candidate clip length in seconds"),
     "max_cut_batch": ("5", "Maximum clips W2 Cutter claims per cycle"),
+    "max_clips_per_source": ("10", "Maximum top-scored clips saved per source video"),
+    "remove_dead_air": ("yes", "Tighten silent pauses > 0.5s during 9:16 variant rendering (yes|no)"),
     "post_spacing_minutes": ("180", "Default minutes between scheduled posts per account"),
     "min_source_height": ("1080", "Recommended minimum video height for crisp 9:16 crop"),
     "clip_finder_prompt": (DEFAULT_CLIP_FINDER_PROMPT, "Prompt template used by W1 Clip Finder"),

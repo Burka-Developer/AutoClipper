@@ -14,7 +14,7 @@ from .agent_sourcing import analyze_source_clippability, scan_transcript_hooks
 from .ai_providers import generate_json, transcribe_audio
 from .config import DB_PATH, DEFAULT_CLIP_FINDER_PROMPT, load_env_dict
 from .database import get_config_map, get_conn, list_winners, log_event, next_id, rows_to_dicts, utc_now
-from .media_engine import cut_clip, detect_audio_spikes, download_and_extract_audio, render_variant, resolve_ffmpeg
+from .media_engine import _ytdlp_base_opts, cut_clip, detect_audio_spikes, download_and_extract_audio, render_variant, resolve_ffmpeg
 from .storage import cut_output_path, publish_artifact, variant_output_path
 from .workbook import sync_workbook
 
@@ -94,14 +94,140 @@ def _snap_to_words(start_sec: float, end_sec: float, words: List[Dict[str, Any]]
         s = max(0.0, round(start_sec, 2))
         e = max(s + 5.0, round(end_sec, 2))
         return s, e
-    # Find nearest word starts/ends
-    best_s = min(words, key=lambda w: abs(float(w["start"]) - start_sec))
-    best_e = min(words, key=lambda w: abs(float(w["end"]) - end_sec))
+
+    # Prefer snapping start_sec to a clean sentence start (word right after ., !, ?) within +-2.5s
+    sent_starts = [
+        words[i]
+        for i in range(len(words))
+        if (i == 0 or str(words[i - 1].get("word", "")).strip().endswith((".", "!", "?")))
+        and abs(float(words[i]["start"]) - start_sec) <= 2.5
+    ]
+    best_s = min(sent_starts, key=lambda w: abs(float(w["start"]) - start_sec)) if sent_starts else min(
+        words, key=lambda w: abs(float(w["start"]) - start_sec)
+    )
+
+    # Prefer snapping end_sec to a sentence end (word ending with ., !, ?) within +-2.5s
+    sent_ends = [
+        w
+        for w in words
+        if str(w.get("word", "")).strip().endswith((".", "!", "?"))
+        and abs(float(w["end"]) - end_sec) <= 2.5
+    ]
+    best_e = min(sent_ends, key=lambda w: abs(float(w["end"]) - end_sec)) if sent_ends else min(
+        words, key=lambda w: abs(float(w["end"]) - end_sec)
+    )
+
     s = max(0.0, float(best_s["start"]))
     e = float(best_e["end"])
     if e <= s + 5.0:
         e = min(max_dur or (s + 45.0), s + 35.0)
     return round(s, 2), round(e, 2)
+
+
+def _chunk_transcript_segments(
+    segments: List[Dict[str, Any]],
+    max_chars: int = 18000,
+    overlap_sec: float = 90.0,
+) -> List[List[Dict[str, Any]]]:
+    """Split long transcripts into overlapping chunks so 2h+ sources are analyzed end-to-end."""
+    valid = [seg for seg in segments if str(seg.get("text", "")).strip()]
+    if not valid:
+        return []
+    chunks: List[List[Dict[str, Any]]] = []
+    idx = 0
+    while idx < len(valid):
+        chunk: List[Dict[str, Any]] = []
+        chars = 0
+        j = idx
+        while j < len(valid):
+            line_len = len(str(valid[j].get("text", ""))) + 28
+            if chunk and chars + line_len > max_chars:
+                break
+            chunk.append(valid[j])
+            chars += line_len
+            j += 1
+        chunks.append(chunk)
+        if j >= len(valid):
+            break
+        chunk_end = float(chunk[-1].get("end", 0))
+        next_idx = j
+        while next_idx > idx + 1 and float(valid[next_idx - 1].get("start", 0)) >= chunk_end - overlap_sec:
+            next_idx -= 1
+        idx = max(idx + 1, next_idx)
+    return chunks
+
+
+def _score_and_dedupe_clips(
+    raw_clips: List[Dict[str, Any]],
+    words: List[Dict[str, Any]],
+    max_dur: float,
+    min_sec: float,
+    max_sec: float,
+    max_clips: int,
+) -> List[Dict[str, Any]]:
+    """Snap to sentences, compute weighted hook/retention/payoff score, and remove heavy overlaps."""
+    lo_dur = max(10.0, float(min_sec) - 5.0)
+    if max_dur > 0 and max_dur < min_sec:
+        lo_dur = min(lo_dur, max(5.0, max_dur * 0.6))
+    hi_dur = min(180.0, float(max_sec) + 15.0)
+    scored: List[Dict[str, Any]] = []
+    for item in raw_clips:
+        if not isinstance(item, dict):
+            continue
+        try:
+            raw_s = float(item.get("start_sec", 0))
+            raw_e = float(item.get("end_sec", 0))
+        except (TypeError, ValueError):
+            continue
+        if raw_e <= raw_s:
+            continue
+        s_sec, e_sec = _snap_to_words(raw_s, raw_e, words, max_dur)
+        dur = round(e_sec - s_sec, 2)
+        if dur < lo_dur or dur > hi_dur:
+            continue
+
+        has_sub = all(k in item for k in ("hook_score", "retention_score", "payoff_score"))
+        if has_sub:
+            try:
+                final_score = round(
+                    0.40 * float(item["hook_score"])
+                    + 0.30 * float(item["retention_score"])
+                    + 0.30 * float(item["payoff_score"])
+                )
+            except (TypeError, ValueError):
+                final_score = int(item.get("score") or 75)
+        else:
+            try:
+                final_score = int(item.get("score") or 75)
+            except (TypeError, ValueError):
+                final_score = 75
+
+        scored.append({
+            "start_sec": s_sec,
+            "end_sec": e_sec,
+            "duration_sec": dur,
+            "hook": str(item.get("hook") or "High-Retention Moment")[:140],
+            "reason": str(item.get("reason") or ""),
+            "category": str(item.get("category") or "micro_story"),
+            "score": max(1, min(100, int(final_score))),
+        })
+
+    scored.sort(key=lambda c: c["score"], reverse=True)
+    kept: List[Dict[str, Any]] = []
+    for cand in scored:
+        overlapped = False
+        for prev in kept:
+            inter = max(0.0, min(cand["end_sec"], prev["end_sec"]) - max(cand["start_sec"], prev["start_sec"]))
+            min_len = min(cand["duration_sec"], prev["duration_sec"])
+            if min_len > 0 and (inter / min_len) >= 0.45:
+                overlapped = True
+                break
+        if not overlapped:
+            kept.append(cand)
+        if len(kept) >= max_clips:
+            break
+    kept.sort(key=lambda c: c["start_sec"])
+    return kept
 
 
 def _format_transcript_for_llm(segments: List[Dict[str, Any]], spikes: List[Dict[str, Any]], max_chars: int = 28000) -> str:
@@ -223,62 +349,58 @@ def run_w1_intake_and_clip_finder(source_id: str, db_path: Path = DB_PATH) -> Di
         if not segments:
             raise RuntimeError("Transcription returned no spoken segments to clip from.")
 
-        # 4. Build Clip Finder Prompt (exact prompt template + {{rules}})
-        min_sec = cfg.get("min_clip_sec", "20")
-        max_sec = cfg.get("max_clip_sec", "90")
+        # 4. Build Clip Finder Prompt across overlapping transcript chunks (no 28k truncation)
+        min_sec = float(cfg.get("min_clip_sec", "20") or 20)
+        max_sec = float(cfg.get("max_clip_sec", "90") or 90)
+        max_clips = int(cfg.get("max_clips_per_source", "10") or 10)
         tmpl = cfg.get("clip_finder_prompt") or DEFAULT_CLIP_FINDER_PROMPT
         prompt_head = (
-            tmpl.replace("{{min_clip_sec}}", str(min_sec))
-            .replace("{{max_clip_sec}}", str(max_sec))
+            tmpl.replace("{{min_clip_sec}}", str(int(min_sec)))
+            .replace("{{max_clip_sec}}", str(int(max_sec)))
             .replace("{{rules}}", camp["rules"] or "No extra campaign rules.")
         )
-        formatted_tx = _format_transcript_for_llm(segments, spikes)
-        full_prompt = (
-            f"{prompt_head}\n\n"
-            f"Source Title: {meta.get('title', '')}\n"
-            f"Detected Hook Trigger Words: {[h['keyword'] for h in hook_hits]}\n"
-            f"Top Audio Spike Seconds: {[s['sec'] for s in spikes[:12]]}\n\n"
-            f"TIMESTAMPED TRANSCRIPT:\n{formatted_tx}"
-        )
 
-        llm_res = generate_json(
-            full_prompt,
-            provider=cfg.get("ai_provider", "auto"),
-            gemini_model=cfg.get("gemini_model", "gemini-2.5-flash"),
-            groq_model=cfg.get("groq_model", "llama-3.3-70b-versatile"),
-            temperature=0.25,
-        )
-        raw_clips = llm_res["data"]
-        if isinstance(raw_clips, dict):
-            raw_clips = raw_clips.get("clips") or raw_clips.get("moments") or []
-        if not isinstance(raw_clips, list):
-            raise RuntimeError(f"Clip Finder returned unexpected JSON type: {type(raw_clips).__name__}")
+        chunks = _chunk_transcript_segments(segments, max_chars=18000, overlap_sec=90.0)
+        raw_clips: List[Dict[str, Any]] = []
+        llm_res: Dict[str, Any] = {"provider": "none"}
+        for c_idx, chunk_segs in enumerate(chunks, start=1):
+            c_start = float(chunk_segs[0].get("start", 0))
+            c_end = float(chunk_segs[-1].get("end", 0))
+            c_spikes = [sp for sp in spikes if c_start - 2.0 <= sp["sec"] <= c_end + 2.0]
+            formatted_tx = _format_transcript_for_llm(chunk_segs, c_spikes, max_chars=24000)
+            full_prompt = (
+                f"{prompt_head}\n\n"
+                f"Source Title: {meta.get('title', '')} (Part {c_idx}/{len(chunks)}: {c_start:.0f}s - {c_end:.0f}s)\n"
+                f"Detected Hook Trigger Words: {[h['keyword'] for h in hook_hits]}\n"
+                f"Top Audio Spike Seconds: {[s['sec'] for s in c_spikes[:12]]}\n\n"
+                f"TIMESTAMPED TRANSCRIPT:\n{formatted_tx}"
+            )
+            llm_res = generate_json(
+                full_prompt,
+                provider=cfg.get("ai_provider", "auto"),
+                gemini_model=cfg.get("gemini_model", "gemini-2.5-flash"),
+                groq_model=cfg.get("groq_model", "llama-3.3-70b-versatile"),
+                temperature=0.25,
+            )
+            part_clips = llm_res["data"]
+            if isinstance(part_clips, dict):
+                part_clips = part_clips.get("clips") or part_clips.get("moments") or []
+            if isinstance(part_clips, list):
+                raw_clips.extend(part_clips)
 
-        # 5. Snap timestamps to transcript words & store Clips rows
+        # 5. Snap timestamps to sentence/word boundaries, score & dedupe, store Clips rows
         created_clips: List[Dict[str, Any]] = []
         max_dur = float(meta.get("duration_sec") or transcript.get("duration") or 0)
+        final_clips = _score_and_dedupe_clips(raw_clips, words, max_dur, min_sec, max_sec, max_clips)
         with get_conn(db_path) as conn:
-            for item in raw_clips[:12]:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    raw_s = float(item.get("start_sec", 0))
-                    raw_e = float(item.get("end_sec", 0))
-                except (TypeError, ValueError):
-                    continue
-                if raw_e <= raw_s:
-                    continue
-                s_sec, e_sec = _snap_to_words(raw_s, raw_e, words, max_dur)
-                dur = round(e_sec - s_sec, 2)
-                if dur < 10.0 or dur > 120.0:
-                    continue
-
+            for item in final_clips:
+                s_sec, e_sec, dur = item["start_sec"], item["end_sec"], item["duration_sec"]
                 clip_words = [w for w in words if float(w["end"]) >= s_sec and float(w["start"]) <= e_sec]
                 excerpt = " ".join(
                     seg["text"] for seg in segments if float(seg["end"]) >= s_sec and float(seg["start"]) <= e_sec
                 ).strip()
                 clip_id = next_id(conn, "clips", "clip_id", "C")
-                hook_text = str(item.get("hook") or "High-Retention Moment")[:140]
+                hook_text = item["hook"]
                 now = utc_now()
                 conn.execute(
                     """
@@ -295,9 +417,9 @@ def run_w1_intake_and_clip_finder(source_id: str, db_path: Path = DB_PATH) -> Di
                         e_sec,
                         dur,
                         hook_text,
-                        str(item.get("reason") or ""),
-                        str(item.get("category") or "micro_story"),
-                        int(item.get("score") or 75),
+                        item["reason"],
+                        item["category"],
+                        item["score"],
                         excerpt,
                         json.dumps(clip_words),
                         now,
@@ -586,23 +708,52 @@ def run_w4_renderer(variant_ids: Optional[List[str]] = None, limit: int = 10, db
             with get_conn(db_path) as conn:
                 clip = conn.execute("SELECT * FROM clips WHERE clip_id=?", (cid,)).fetchone()
                 recipe = conn.execute("SELECT * FROM recipes WHERE recipe_id=?", (rid,)).fetchone()
+                camp = conn.execute("SELECT * FROM campaigns WHERE campaign_id=?", (clip["campaign_id"],)).fetchone() if clip else None
+                src_row = conn.execute("SELECT audio_spikes_json FROM sources WHERE source_id=?", (sid,)).fetchone()
             if not clip or not clip["local_path"] or not Path(clip["local_path"]).exists():
                 raise FileNotFoundError(f"Cut clip missing for {cid}")
             if not recipe:
                 raise ValueError(f"Recipe not found: {rid}")
 
             words = json.loads(clip["words_json"] or "[]")
-            out_path = variant_output_path(sid, cid, vid, rid)
+            clip_s, clip_e = float(clip["start_sec"]), float(clip["end_sec"])
+            raw_spikes = json.loads((src_row["audio_spikes_json"] if src_row else "[]") or "[]")
+            clip_spikes = [
+                round(float(sp["sec"]) - clip_s, 2)
+                for sp in raw_spikes
+                if clip_s + 0.3 <= float(sp.get("sec", -1)) <= clip_e - 0.3
+            ]
+            cfg = get_config_map(db_path)
+            remove_dead_air = (cfg.get("remove_dead_air", "yes") or "yes").lower().strip() == "yes"
+
+            with get_conn(db_path) as conn:
+                clip_order = conn.execute(
+                    "SELECT COUNT(*) FROM clips WHERE source_id=? AND (start_sec < ? OR (start_sec = ? AND clip_id < ?))",
+                    (sid, clip_s, clip_s, cid),
+                ).fetchone()[0] + 1
+            out_path = variant_output_path(
+                sid,
+                cid,
+                vid,
+                rid,
+                clip_order=clip_order,
+                framing=str(recipe["framing"] or ""),
+                hook=str(clip["hook"] or var.get("top_text") or ""),
+            )
             render_variant(
                 cut_path=Path(clip["local_path"]),
                 recipe=dict(recipe),
                 words=words,
-                clip_start=float(clip["start_sec"]),
+                clip_start=clip_s,
                 clip_duration=float(clip["duration_sec"]),
                 top_text=var["top_text"],
                 out_path=out_path,
+                campaign=dict(camp) if camp else None,
+                audio_spikes=clip_spikes,
+                remove_dead_air=remove_dead_air,
+                use_gemini_vision=True,
             )
-            pub = publish_artifact(out_path, f"sources/{sid}/variants/{vid}_{rid}.mp4")
+            pub = publish_artifact(out_path, f"sources/{sid}/variants/{out_path.name}")
 
             with get_conn(db_path) as conn:
                 conn.execute(
@@ -840,7 +991,7 @@ def run_w5_publisher(post_ids: Optional[List[str]] = None, db_path: Path = DB_PA
 def _fetch_ytdlp_views(post_url: str) -> Optional[int]:
     import yt_dlp
 
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as ydl:
+    with yt_dlp.YoutubeDL({**_ytdlp_base_opts(), "skip_download": True}) as ydl:
         info = ydl.extract_info(post_url, download=False)
         vc = info.get("view_count")
         return int(vc) if vc is not None else None

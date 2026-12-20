@@ -48,6 +48,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 min_views INTEGER NOT NULL DEFAULT 10000,
                 rules TEXT NOT NULL DEFAULT '',
                 niche TEXT NOT NULL DEFAULT 'general',
+                accent_colour TEXT NOT NULL DEFAULT '#00E5FF',
+                logo_path TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'active',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -211,13 +213,21 @@ def init_db(db_path: Path = DB_PATH) -> None:
             """
         )
 
-        # Seed Recipes V1-V5 from the specification
+        # Migrate older databases: add branding columns on campaigns
+        camp_cols = {row[1] for row in conn.execute("PRAGMA table_info(campaigns)").fetchall()}
+        if "accent_colour" not in camp_cols:
+            conn.execute("ALTER TABLE campaigns ADD COLUMN accent_colour TEXT NOT NULL DEFAULT '#00E5FF'")
+        if "logo_path" not in camp_cols:
+            conn.execute("ALTER TABLE campaigns ADD COLUMN logo_path TEXT NOT NULL DEFAULT ''")
+
+        # Seed Recipes V1-V6 from the specification
         seed_recipes = [
             ("V1", "yes", "blur", "bold", "bottom", "white", "on", "Blurred 9:16 fill + heavy 2-3 word bold captions + top hook"),
             ("V2", "yes", "black", "oneword", "middle", "white", "on", "Black letterbox + centered single-word pop captions + top hook"),
             ("V3", "yes", "white", "kinetic", "bottom", "black", "on", "Clean white frame + kinetic karaoke highlight + black text + top hook"),
             ("V4", "no", "blur", "invert", "bottom", "white", "off", "Blurred fill + inverted solid-box captions (disabled by default)"),
             ("V5", "no", "crop", "headline", "top", "white", "on", "Full 9:16 center crop + top headline subtitle banner"),
+            ("V6", "yes", "stack", "split", "middle", "white", "off", "Streamer webcam (auto-detected) on top + gameplay below + white/cyan caption on the seam"),
         ]
         for r in seed_recipes:
             conn.execute(
